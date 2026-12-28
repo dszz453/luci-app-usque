@@ -1,0 +1,66 @@
+#!/bin/sh
+# usque-diag - network diagnostics for luci-app-usque.
+# quick: synchronous latency / loss / exit IP check.
+# deep: 60-second trend sampling, runs in background, result in
+# /tmp/usque-diag-deep.json (the LuCI page polls for it).
+WG_IF="usque"
+
+do_quick() {
+	local up=false exit_ip="" country="" lat="" loss=""
+	if ip link show "$WG_IF" >/dev/null 2>&1; then
+		up=true
+		exit_ip=$(curl -s --interface "$WG_IF" --max-time 5 https://api.ipify.org 2>/dev/null)
+		country=$(curl -s --interface "$WG_IF" --max-time 5 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | awk -F= '/^loc=/{print $2}')
+		local pr
+		pr=$(ping -c 4 -W 2 -I "$WG_IF" 1.1.1.1 2>/dev/null)
+		lat=$(echo "$pr" | awk -F/ '/rtt/ {print $5}')
+		loss=$(echo "$pr" | awk '/packet loss/ {print $6}')
+	else
+		local pr
+		pr=$(ping -c 4 -W 2 1.1.1.1 2>/dev/null)
+		lat=$(echo "$pr" | awk -F/ '/rtt/ {print $5}')
+		loss=$(echo "$pr" | awk '/packet loss/ {print $6}')
+	fi
+	jq -n --argjson up "$up" --arg exit_ip "$exit_ip" --arg country "$country" \
+		--arg latency_ms "$lat" --arg loss "$loss" \
+		'{tunnel_up:$up, exit_ip:$exit_ip, exit_country:$country, latency_ms:$latency_ms, loss:$loss}'
+}
+
+do_deep() {
+	(
+		local i samples="" loss_n=0 sum=0 n=0
+		for i in $(seq 1 12); do
+			local r
+			if ip link show "$WG_IF" >/dev/null 2>&1; then
+				r=$(ping -c 1 -W 2 -I "$WG_IF" 1.1.1.1 2>/dev/null | awk -F'time=' '/time=/ {print $2}' | cut -d' ' -f1)
+			else
+				r=$(ping -c 1 -W 2 1.1.1.1 2>/dev/null | awk -F'time=' '/time=/ {print $2}' | cut -d' ' -f1)
+			fi
+			if [ -n "$r" ]; then
+				samples="$samples $r"
+				sum=$(awk "BEGIN{print $sum+$r}")
+				n=$((n+1))
+			else
+				loss_n=$((loss_n+1))
+			fi
+			sleep 5
+		done
+		local avg=0
+		[ "$n" -gt 0 ] && avg=$(awk "BEGIN{print $sum/$n}")
+		jq -n --arg samples "$samples" --argjson ok "$n" --argjson lost "$loss_n" --arg avg "$avg" \
+			'{samples:($samples|split(" ")|map(select(.!=""))|map(tonumber)), ok:$ok, lost:$lost, avg_ms:$avg}'
+	) > /tmp/usque-diag-deep.json 2>/dev/null &
+	echo '{"status":"running"}'
+}
+
+case "$1" in
+	quick) do_quick ;;
+	deep)
+		if [ -f /tmp/usque-diag-deep.json ] && [ $(( $(date +%s) - $(stat -c %Y /tmp/usque-diag-deep.json 2>/dev/null || echo 0) )) -lt 300 ]; then
+			cat /tmp/usque-diag-deep.json
+		else
+			do_deep
+		fi
+		;;
+	*) do_quick ;;
+esac

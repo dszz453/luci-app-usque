@@ -1,0 +1,77 @@
+#!/bin/sh
+# usque-install-bundle - install the dependency packages bundled with
+# luci-app-usque (in /usr/share/usque/bundles). Only installs what is
+# missing; skips kernel modules built for a different kernel version.
+# Supports opkg (.ipk, OpenWrt <= 24.10) and apk (.apk, OpenWrt 25.12+).
+BUNDLE_DIR="/usr/share/usque/bundles"
+LOG="/tmp/usque-bundle.log"
+
+log() { echo "$*" | tee -a "$LOG"; }
+
+is_installed_opkg() {
+	opkg list-installed 2>/dev/null | grep -q "^$1 "
+}
+
+is_installed_apk() {
+	apk info -e "$1" >/dev/null 2>&1
+}
+
+pkg_name_ipk() {
+	# filename like name_version_arch.ipk -> name
+	basename "$1" | sed 's/_[^_]*_[^_]*\.ipk$//'
+}
+
+pkg_name_apk() {
+	basename "$1" | sed 's/-[0-9][^-]*\.apk$//;s/-[0-9][^-]*-r[0-9]*\.apk$//'
+}
+
+install_ipk() {
+	local f="$1" name kver
+	name=$(pkg_name_ipk "$f")
+	case "$name" in
+		kmod-*)
+			kver=$(basename "$f" | sed 's/^.*_\([0-9][0-9.]*\)-[0-9]-.*\.ipk$/\1/')
+			if [ -n "$kver" ] && [ "$kver" != "$(uname -r)" ]; then
+				log "skip $name: built for kernel $kver, running $(uname -r)"
+				return 0
+			fi
+			;;
+	esac
+	if is_installed_opkg "$name"; then
+		log "skip $name: already installed"
+		return 0
+	fi
+	log "installing $name ..."
+	opkg install "$f" >> "$LOG" 2>&1 || log "$name install failed (see $LOG)"
+}
+
+install_apk() {
+	local f="$1" name
+	name=$(pkg_name_apk "$f")
+	if is_installed_apk "$name"; then
+		log "skip $name: already installed"
+		return 0
+	fi
+	log "installing $name ..."
+	apk add --allow-untrusted "$f" >> "$LOG" 2>&1 || log "$name install failed (see $LOG)"
+}
+
+main() {
+	: > "$LOG"
+	[ -d "$BUNDLE_DIR" ] || { log "no bundle dir $BUNDLE_DIR"; exit 0; }
+	local f found=0
+	for f in "$BUNDLE_DIR"/*.ipk; do
+		[ -e "$f" ] || continue
+		found=1
+		install_ipk "$f"
+	done
+	for f in "$BUNDLE_DIR"/*.apk; do
+		[ -e "$f" ] || continue
+		found=1
+		install_apk "$f"
+	done
+	[ "$found" = "1" ] || log "bundle is empty"
+	log "done"
+}
+
+main "$@"

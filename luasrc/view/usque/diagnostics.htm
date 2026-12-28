@@ -1,0 +1,39 @@
+<%+header%>
+<h2 name="content"><%:Usque WARP - 诊断%></h2>
+<div class="cbi-map">
+	<div class="cbi-section">
+		<h3><%:网络质量%></h3>
+		<div class="cbi-section-node">
+			<p><%:延迟、丢包与 60 秒趋势。深度检查需确认后才会执行。%></p>
+			<button class="btn cbi-button cbi-button-apply" id="diag-quick"><%:快速检查%></button>
+			<button class="btn cbi-button" id="diag-deep"><%:深度检查%></button>
+			<pre id="diag-out" style="margin-top:12px;white-space:pre-wrap">--</pre>
+		</div>
+	</div>
+	<div class="cbi-section">
+		<h3><%:节点测速%></h3>
+		<div class="cbi-section-node">
+			<p><%:对已订阅的节点逐个测握手延迟，并更新到「节点订阅」页。%></p>
+			<button class="btn cbi-button" id="diag-eptest"><%:开始测速%></button>
+			<span id="diag-eptest-state" style="margin-left:8px;color:#666"></span>
+		</div>
+	</div>
+</div>
+<script type="text/javascript">
+function diagRun(kind) {
+	var out = document.getElementById('diag-out');
+	out.textContent = '<%:检查中…%>';
+	fetch('<%=url("admin/services/usque/api/diag")%>?kind=' + kind).then(function(r){return r.json();}).then(function(j){
+		out.textContent = JSON.stringify(j, null, 2);
+	}).catch(function(){ out.textContent = '<%:检查失败%>'; });
+}
+document.getElementById('diag-quick').addEventListener('click', function(){ diagRun('quick'); });
+document.getElementById('diag-deep').addEventListener('click', function(){
+	if (confirm('<%:深度检查会产生较多探测流量，确认执行吗？%>')) diagRun('deep');
+});
+document.getElementById('diag-eptest').addEventListener('click', function(){
+	document.getElementById('diag-eptest-state').textContent = '<%:测速进行中，后台完成后刷新「节点订阅」页查看。%>';
+	fetch('<%=url("admin/services/usque/api/endpoints_test")%>');
+});
+</script>
+<%+footer%>

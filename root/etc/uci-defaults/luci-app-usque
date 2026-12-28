@@ -1,0 +1,5 @@
+#!/bin/sh
+# luci-app-usque first-install defaults: enable the service script only,
+# the tunnel itself stays off until the user registers an account.
+[ -x /etc/init.d/usque ] && /etc/init.d/usque enable >/dev/null 2>&1
+exit 0

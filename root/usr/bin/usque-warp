@@ -1,0 +1,97 @@
+#!/bin/sh
+# usque-warp - register / manage WARP accounts on OpenWrt.
+# Uses the public WARP registration API (the same flow as wgcf).
+# All code here is original.
+. /lib/functions.sh
+
+API="https://api.cloudflareclient.com/v0a745"
+
+do_register() {
+	command -v wg >/dev/null 2>&1 || { echo "wireguard-tools missing"; exit 1; }
+	command -v jq >/dev/null 2>&1 || { echo "jq missing"; exit 1; }
+	local priv pub install_id tos resp id token
+	priv=$(wg genkey)
+	pub=$(echo "$priv" | wg pubkey)
+	install_id=$(cat /proc/sys/kernel/random/uuid | tr -d '-')
+	tos=$(date -u +%Y-%m-%dT%H:%M:%S.000Z)
+	resp=$(curl -s --max-time 25 -X POST "$API/reg" \
+		-H "Content-Type: application/json" \
+		-d "{\"install_id\":\"$install_id\",\"tos\":\"$tos\",\"key\":\"$pub\",\"fcm_token\":\"\",\"type\":\"Android\",\"locale\":\"en-US\"}")
+	echo "$resp" | jq -e '.success == true' >/dev/null 2>&1 || { echo "register failed: $resp"; exit 1; }
+	id=$(echo "$resp" | jq -r '.result.id')
+	token=$(echo "$resp" | jq -r '.result.token')
+	local ipv4 ipv6 peer_key peer_ep
+	ipv4=$(echo "$resp" | jq -r '.result.config.interface.addresses[] | select(test("."))')
+	ipv6=$(echo "$resp" | jq -r '.result.config.interface.addresses[] | select(test(":"))')
+	peer_key=$(echo "$resp" | jq -r '.result.config.peers[0].public_key')
+	peer_ep=$(echo "$resp" | jq -r '.result.config.peers[0].endpoint.host')
+	local name="warp-${id%%-*}"
+	local sec
+	sec=$(uci add usque account 2>/dev/null)
+	[ -n "$sec" ] || { echo "uci add failed"; exit 1; }
+	uci set "usque.$sec.name=$name"
+	uci set "usque.$sec.tier=free"
+	uci set "usque.$sec.device_id=$id"
+	uci set "usque.$sec.token=$token"
+	uci set "usque.$sec.private_key=$priv"
+	uci set "usque.$sec.ipv4=$ipv4"
+	uci set "usque.$sec.ipv6=$ipv6"
+	uci set "usque.$sec.peer_key=$peer_key"
+	uci set "usque.$sec.endpoint=$peer_ep"
+	uci commit usque
+	uci set usque.global.account="$sec"
+	uci commit usque
+	echo "registered account $name ($sec)"
+}
+
+do_license() {
+	local key="$1" sec
+	[ -n "$key" ] || { echo "usage: license <WARP License Key>"; exit 1; }
+	sec=$(uci get usque.global.account 2>/dev/null)
+	local id token
+	id=$(uci get "usque.$sec.device_id" 2>/dev/null)
+	token=$(uci get "usque.$sec.token" 2>/dev/null)
+	[ -n "$id" ] && [ -n "$token" ] || { echo "no active account"; exit 1; }
+	local resp
+	resp=$(curl -s --max-time 20 -X PUT "$API/reg/$id/account" \
+		-H "Authorization: Bearer $token" -H "Content-Type: application/json" \
+		-d "{\"license_key\":\"$key\"}")
+	echo "$resp" | jq -e '.success == true' >/dev/null 2>&1 || { echo "license failed: $resp"; exit 1; }
+	uci set "usque.$sec.tier=plus"
+	uci set "usque.$sec.license_key=$key"
+	uci commit usque
+	echo "WARP+ license applied"
+}
+
+do_import() {
+	local file="$1"
+	[ -f "$file" ] || { echo "usage: import <config.json>"; exit 1; }
+	command -v jq >/dev/null 2>&1 || { echo "jq missing"; exit 1; }
+	local priv ipv4 ipv6 peer_key peer_ep name
+	priv=$(jq -r '.private_key // .PrivateKey // .config.interface.private_key // empty' "$file")
+	ipv4=$(jq -r '.ipv4 // .address // .config.interface.addresses[0] // empty' "$file")
+	ipv6=$(jq -r '.ipv6 // .config.interface.addresses[1] // empty' "$file")
+	peer_key=$(jq -r '.peer_key // .peer.public_key // .config.peers[0].public_key // empty' "$file")
+	peer_ep=$(jq -r '.endpoint // .peer.endpoint // .config.peers[0].endpoint.host // empty' "$file")
+	name=$(jq -r '.name // empty' "$file")
+	[ -n "$priv" ] || { echo "no private key in file"; exit 1; }
+	[ -n "$name" ] || name="imported-$(date +%s)"
+	local sec
+	sec=$(uci add usque account 2>/dev/null)
+	uci set "usque.$sec.name=$name"
+	uci set "usque.$sec.tier=free"
+	uci set "usque.$sec.private_key=$priv"
+	[ -n "$ipv4" ] && uci set "usque.$sec.ipv4=$ipv4"
+	[ -n "$ipv6" ] && uci set "usque.$sec.ipv6=$ipv6"
+	[ -n "$peer_key" ] && uci set "usque.$sec.peer_key=$peer_key"
+	[ -n "$peer_ep" ] && uci set "usque.$sec.endpoint=$peer_ep"
+	uci commit usque
+	echo "imported account $name ($sec)"
+}
+
+case "$1" in
+	register) do_register ;;
+	license) do_license "$2" ;;
+	import) do_import "$2" ;;
+	*) echo "usage: $0 {register|license <key>|import <config.json>}"; exit 1 ;;
+esac

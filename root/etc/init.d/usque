@@ -1,0 +1,25 @@
+#!/bin/sh /etc/rc.common
+# luci-app-usque service script
+START=99
+STOP=10
+
+start() {
+	/usr/bin/usque-control start
+}
+
+stop() {
+	/usr/bin/usque-control stop
+}
+
+restart() {
+	stop
+	start
+}
+
+reload() {
+	/usr/bin/usque-control reload
+}
+
+status() {
+	/usr/bin/usque-control status
+}

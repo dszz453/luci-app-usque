@@ -1,0 +1,49 @@
+[package]
+name = "usque-router"
+version = "0.4.1"
+edition = "2024"
+license = "MIT"
+description = "Router host for the upstream Usque MASQUE engine (usque-engine as a library) plus a minimal OpenWrt agent speaking the upstream agent protocol"
+
+[[bin]]
+name = "usque-router"
+path = "src/main.rs"
+
+[[bin]]
+name = "usque-router-agent"
+path = "src/bin/usque-router-agent.rs"
+
+[dependencies]
+usque-engine = { path = "../../usque-app-ref/crates/usque-engine" }
+usque-ipc = { path = "../../usque-app-ref/crates/usque-ipc" }
+usque-core = { path = "../../usque-app-ref/crates/usque-core" }
+usque-platform = { path = "../../usque-app-ref/crates/usque-platform" }
+async-trait = "0.1.89"
+base64 = "0.23.1"
+clap = { version = "4.5.48", features = ["derive"] }
+libc = "0.2.189"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.145"
+sha2 = "0.11.0"
+tokio = { version = "1.47.1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tracing = "0.1.41"
+tracing-subscriber = { version = "0.3.20", features = ["env-filter", "fmt", "json"] }
+uuid = { version = "1.18.1", features = ["serde", "v4"] }
+zeroize = { version = "1.8.2", features = ["derive", "serde"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+# The upstream workspace patches these crates-io dependencies to vendored
+# forks in third_party/ (custom BoringSSL symbols, bounded-buffer netcore,
+# BBRv3 quiche, ...). [patch] only applies at a workspace root, and this
+# crate is its own workspace, so the same patch table must be repeated
+# here — otherwise cargo fetches the real registry crates, which lack the
+# APIs usque-transport/usque-engine use (USQUE_SSL_CTX_*, TcpBufferMetrics).
+[patch.crates-io]
+smoltcp = { path = "../../usque-app-ref/third_party/smoltcp-0.14.0" }
+x25519-dalek = { path = "../../usque-app-ref/third_party/x25519-dalek-2.0.1" }
+quiche = { path = "../../usque-app-ref/third_party/quiche-0.30.2" }
+boring-sys = { path = "../../usque-app-ref/third_party/boring-sys-4.22.0" }
+ts_netstack_smoltcp = { path = "../../usque-app-ref/third_party/ts_netstack_smoltcp-0.7.1" }

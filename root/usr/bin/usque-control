@@ -1,0 +1,755 @@
+#!/bin/sh
+# usque-control - manage the Usque WARP tunnel on OpenWrt (plan B:
+# native WireGuard transport, LuCI pages mirror the usque-app screens).
+# All code here is original; it only follows the public WARP WireGuard
+# registration flow and the feature model of usque-app v0.4.1.
+. /lib/functions.sh
+
+WG_IF="usque"
+CHAIN_IF="usque-chain"
+CONF_DIR="/etc/usque"
+WG_CONF="$CONF_DIR/wg.conf"
+STATE_FILE="/var/run/usque.state"
+MARK="0x1"
+TABLE="100"
+CHAIN_TABLE="102"
+WARP_PEER_KEY="bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
+WARP_ENDPOINT="engage.cloudflareclient.com:2408"
+
+log() { logger -t usque-control "$*"; echo "$*" >&2; }
+
+lan_dev() {
+	local d
+	d=$(uci get network.lan.device 2>/dev/null) || d=$(uci get network.lan.ifname 2>/dev/null) || d="br-lan"
+	echo "$d"
+}
+
+wan_gw() {
+	ip route show default 2>/dev/null | awk '/default/ {print $3; exit}'
+}
+
+# ---------- config helpers ----------
+load_cfg() {
+	config_load usque
+	config_get_bool CFG_ENABLED global enabled 0
+	config_get CFG_ACCOUNT global account "default"
+	config_get CFG_REGION exit region "auto"
+	config_get CFG_ENDPOINT exit endpoint "auto"
+	config_get CFG_IPPREF exit ip_preference "auto"
+	config_get CFG_CONGESTION transport congestion "cubic"
+	config_get CFG_MTU transport mtu "1280"
+	config_get CFG_KEEPALIVE transport keepalive "25"
+	config_get_bool CFG_TUN proxy tun 1
+	config_get_bool CFG_SOCKS proxy socks 1
+	config_get CFG_SOCKS_ADDR proxy socks_addr "0.0.0.0"
+	config_get CFG_SOCKS_PORT proxy socks_port "1080"
+	config_get_bool CFG_HTTP proxy http 1
+	config_get CFG_HTTP_ADDR proxy http_addr "0.0.0.0"
+	config_get CFG_HTTP_PORT proxy http_port "8080"
+	config_get CFG_WARP_DNS dns warp_dns "1.1.1.1"
+	config_get CFG_DIRECT_MODE dns direct_mode "doh"
+	config_get CFG_DOH_URL dns doh_url "https://dns.cloudflare.com/dns-query"
+	config_get CFG_DOT_SERVER dns dot_server "1.1.1.1"
+	config_get CFG_ROUTE_MODE routing mode "proxy"
+	config_get_bool CFG_ADS routing ads_block 0
+	config_get_bool CFG_CHAIN_ON chain enabled 0
+	config_get CFG_CHAIN_TYPE chain type "none"
+	config_get CFG_CHAIN_CONF chain config_file "/etc/usque/chain.conf"
+	config_get CFG_TUNNEL_MODE global tunnel_mode "masque"
+	config_get CFG_EP_SEL exit endpoint_selection "automatic"
+	config_get CFG_EP_V4 exit endpoint_ipv4 "162.159.198.2"
+	config_get CFG_EP_V6 exit endpoint_ipv6 "2606:4700:103::2"
+	config_get CFG_EP_PORT exit endpoint_port "443"
+	config_get CFG_EP_SNI exit endpoint_sni "speed.cloudflare.com"
+	config_get CFG_EP_REGION exit endpoint_preset_region ""
+}
+
+# ---------- MASQUE engine (Plan A) ----------
+# The engine host is the usque-router daemon installed at
+# /usr/lib/usque/usque-engine (so /proc/<pid>/exe matches the install
+# record the router agent authenticates against). The agent is a separate
+# minimal OpenWrt agent speaking the upstream agent protocol.
+ENGINE_BIN="/usr/lib/usque/usque-engine"
+ROUTER_AGENT_BIN="/usr/bin/usque-router-agent"
+ENGINE_CFG="/etc/usque/engine.json"
+INSTALL_RECORD="/etc/usque/install.json"
+ROUTER_SOCK="/run/usque/router.sock"
+AGENT_SOCK="/run/usque/agent.sock"
+AGENT_PID="/var/run/usque-router-agent.pid"
+ROUTER_PID="/var/run/usque-router.pid"
+
+# Send one JSON-lines command to the router daemon's control socket.
+# busybox nc closes its write side after stdin EOF, which makes the
+# daemon see EOF and close the connection after replying.
+router_cmd() {
+	[ -S "$ROUTER_SOCK" ] || return 1
+	printf '%s\n' "$1" | nc -w 10 -U "$ROUTER_SOCK" 2>/dev/null
+}
+
+# Patch the engine config (written by the daemon on first run) with the
+# endpoint settings from UCI. The runtime profile is hydrated from
+# .network in the engine config, so this is where exit IP selection lives.
+# Must run BEFORE the daemon starts: the daemon reads the file once at
+# startup and keeps it in memory.
+sync_engine_config() {
+	command -v jq >/dev/null 2>&1 || { log "jq missing, cannot sync engine config"; return 1; }
+	if [ ! -f "$ENGINE_CFG" ]; then
+		"$ENGINE_BIN" --config "$ENGINE_CFG" --validate-only >/dev/null 2>&1 \
+			|| { log "engine could not create default config"; return 1; }
+	fi
+	local tmp="$ENGINE_CFG.tmp"
+	jq --arg sel "$CFG_EP_SEL" --arg v4 "$CFG_EP_V4" --arg v6 "$CFG_EP_V6" \
+		--argjson port "${CFG_EP_PORT:-443}" --arg sni "$CFG_EP_SNI" \
+		--arg region "$CFG_EP_REGION" --argjson mtu "${CFG_MTU:-1280}" \
+		'.network.endpoint.selection = $sel
+		 | .network.endpoint.ipv4 = $v4
+		 | .network.endpoint.ipv6 = $v6
+		 | .network.endpoint.port = $port
+		 | .network.endpoint.sni = $sni
+		 | .network.endpoint.preset_region = (if $region == "" then null else $region end)
+		 | .network.mtu = $mtu' "$ENGINE_CFG" > "$tmp" 2>/dev/null \
+		&& mv "$tmp" "$ENGINE_CFG" || { log "engine config patch failed"; rm -f "$tmp"; return 1; }
+}
+
+masque_start() {
+	[ -x "$ENGINE_BIN" ] || { log "engine binary $ENGINE_BIN missing"; return 1; }
+	[ -x "$ROUTER_AGENT_BIN" ] || { log "router agent $ROUTER_AGENT_BIN missing"; return 1; }
+	[ -f "$INSTALL_RECORD" ] || { log "install record $INSTALL_RECORD missing"; return 1; }
+	sync_engine_config || return 1
+	mkdir -p /run/usque
+	chmod 755 /run/usque
+	# Router agent (minimal OpenWrt agent: TUN, policy routing, egress leases).
+	if ! pgrep -f "usque-router-agent" >/dev/null 2>&1; then
+		"$ROUTER_AGENT_BIN" --socket "$AGENT_SOCK" --install-record "$INSTALL_RECORD" \
+			>>/var/log/usque-agent.log 2>&1 &
+		echo $! > "$AGENT_PID"
+	fi
+	# Engine host daemon.
+	if ! pgrep -f "usque-engine" >/dev/null 2>&1; then
+		"$ENGINE_BIN" --config "$ENGINE_CFG" --control-sock "$ROUTER_SOCK" \
+			>>/var/log/usque-router.log 2>&1 &
+		echo $! > "$ROUTER_PID"
+	fi
+	local i
+	for i in $(seq 1 30); do
+		[ -S "$ROUTER_SOCK" ] && break
+		sleep 1
+	done
+	[ -S "$ROUTER_SOCK" ] || { log "engine daemon did not come up"; return 1; }
+	# First run: register the WARP identity through the engine (keys go to
+	# the file vault, /etc/usque/vault, root-only).
+	if [ "$(jq -r '.profiles | length' "$ENGINE_CFG" 2>/dev/null)" = "0" ]; then
+		if ! router_cmd '{"cmd":"register"}' | grep -q '"ok":true'; then
+			log "engine identity registration failed; run: usque-control masque-register"
+			return 1
+		fi
+	fi
+	router_cmd '{"cmd":"connect"}' | grep -q '"ok":true' || { log "engine connect failed"; return 1; }
+}
+
+masque_stop() {
+	router_cmd '{"cmd":"disconnect"}' >/dev/null 2>&1
+	router_cmd '{"cmd":"shutdown"}' >/dev/null 2>&1
+	sleep 1
+	[ -f "$ROUTER_PID" ] && kill "$(cat "$ROUTER_PID")" 2>/dev/null
+	[ -f "$AGENT_PID" ] && kill "$(cat "$AGENT_PID")" 2>/dev/null
+	pkill -f "usque-engine" 2>/dev/null
+	pkill -f "usque-router-agent" 2>/dev/null
+	rm -f "$ROUTER_PID" "$AGENT_PID"
+	# The agent removes its own routes on a clean shutdown; flush anything
+	# left behind (table 100 is the tunnel table in both modes).
+	ip rule del fwmark "$MARK" lookup "$TABLE" 2>/dev/null
+	ip route flush table "$TABLE" 2>/dev/null
+}
+
+masque_status_json() {
+	router_cmd '{"cmd":"status"}' 2>/dev/null
+}
+
+# ---------- WireGuard interface ----------
+write_wg_conf() {
+	local priv peer_key endpoint ipv4 ipv6
+	config_get priv "$CFG_ACCOUNT" private_key ""
+	[ -n "$priv" ] || { log "no private key for account $CFG_ACCOUNT, register first"; return 1; }
+	config_get peer_key "$CFG_ACCOUNT" peer_key "$WARP_PEER_KEY"
+	config_get endpoint "$CFG_ACCOUNT" endpoint "$WARP_ENDPOINT"
+	config_get ipv4 "$CFG_ACCOUNT" ipv4 ""
+	config_get ipv6 "$CFG_ACCOUNT" ipv6 ""
+	[ -n "$ipv4" ] || { log "account $CFG_ACCOUNT has no addresses, register first"; return 1; }
+	mkdir -p "$CONF_DIR"
+	{
+		echo "[Interface]"
+		echo "PrivateKey = $priv"
+		echo "Address = $ipv4"
+		[ -n "$ipv6" ] && echo "Address = $ipv6"
+		echo "MTU = $CFG_MTU"
+		echo "DNS = $CFG_WARP_DNS"
+		echo ""
+		echo "[Peer]"
+		echo "PublicKey = $peer_key"
+		echo "Endpoint = $endpoint"
+		echo "AllowedIPs = 0.0.0.0/0, ::/0"
+		echo "PersistentKeepalive = $CFG_KEEPALIVE"
+	} > "$WG_CONF"
+	chmod 600 "$WG_CONF"
+}
+
+wg_up() {
+	write_wg_conf || return 1
+	ip link add dev "$WG_IF" type wireguard 2>/dev/null
+	wg setconf "$WG_IF" "$WG_CONF" || { log "wg setconf failed"; return 1; }
+	local ipv4 ipv6
+	config_get ipv4 "$CFG_ACCOUNT" ipv4 ""
+	config_get ipv6 "$CFG_ACCOUNT" ipv6 ""
+	ip addr flush dev "$WG_IF" 2>/dev/null
+	[ -n "$ipv4" ] && ip addr add "$ipv4" dev "$WG_IF" 2>/dev/null
+	[ -n "$ipv6" ] && ip addr add "$ipv6" dev "$WG_IF" 2>/dev/null
+	ip link set "$WG_IF" mtu "$CFG_MTU" up
+}
+
+wg_down() {
+	ip link del dev "$WG_IF" 2>/dev/null
+}
+
+# ---------- policy routing ----------
+# One fwmark rule only: marked LAN/proxy traffic goes to the chain table
+# when a chain exit is on, otherwise straight to the WARP table.
+# Chain clients (openvpn/wireguard/sing-box) run as root and reach their
+# server via an explicit "to <ip> lookup 100" rule (see add_chain_route),
+# so their output never enters the chain tunnel itself.
+route_up() {
+	ip route replace default dev "$WG_IF" table "$TABLE"
+	if [ "$CFG_CHAIN_ON" = "1" ] && [ "$CFG_CHAIN_TYPE" != "none" ]; then
+		ip route replace default dev "$CHAIN_IF" table "$CHAIN_TABLE" 2>/dev/null
+		ip rule del fwmark "$MARK" lookup "$TABLE" 2>/dev/null
+		ip rule show | grep -q "fwmark $MARK lookup $CHAIN_TABLE" || ip rule add fwmark "$MARK" lookup "$CHAIN_TABLE"
+	else
+		ip rule del fwmark "$MARK" lookup "$CHAIN_TABLE" 2>/dev/null
+		ip rule show | grep -q "fwmark $MARK lookup $TABLE" || ip rule add fwmark "$MARK" lookup "$TABLE"
+	fi
+}
+
+route_down() {
+	ip rule del fwmark "$MARK" lookup "$TABLE" 2>/dev/null
+	ip rule del fwmark "$MARK" lookup "$CHAIN_TABLE" 2>/dev/null
+	ip route flush table "$TABLE" 2>/dev/null
+	ip route flush table "$CHAIN_TABLE" 2>/dev/null
+}
+
+# ---------- firewall marking (nftables preferred, iptables fallback) ----------
+resolve_domains() {
+	# $1 = file with one domain per line, $2 = output file with IPs
+	local d ip
+	: > "$2"
+	while read -r d; do
+		[ -z "$d" ] && continue
+		nslookup "$d" "$CFG_WARP_DNS" 2>/dev/null | sed -n '/^Name:/,$p' | awk '/Address/ {print $NF}' >> "$2" 2>/dev/null
+	done < "$1"
+}
+
+setup_fw_nft() {
+	command -v nft >/dev/null 2>&1 || return 1
+	local lan tmpd
+	lan=$(lan_dev)
+	tmpd=$(mktemp -d)
+	# collect CIDR + resolved domain IPs
+	{
+		config_list_foreach routing direct_cidr echo
+	} > "$tmpd/direct_cidr" 2>/dev/null
+	{
+		config_list_foreach routing reject_cidr echo
+	} > "$tmpd/reject_cidr" 2>/dev/null
+	{
+		config_list_foreach routing proxy_cidr echo
+	} > "$tmpd/proxy_cidr" 2>/dev/null
+	{
+		config_list_foreach routing direct_domain echo
+	} > "$tmpd/direct_dom" 2>/dev/null
+	{
+		config_list_foreach routing reject_domain echo
+	} > "$tmpd/reject_dom" 2>/dev/null
+	{
+		config_list_foreach routing proxy_domain echo
+	} > "$tmpd/proxy_dom" 2>/dev/null
+	resolve_domains "$tmpd/direct_dom" "$tmpd/direct_ip"
+	resolve_domains "$tmpd/reject_dom" "$tmpd/reject_ip"
+	resolve_domains "$tmpd/proxy_dom" "$tmpd/proxy_ip"
+	if [ "$CFG_ADS" = "1" ]; then
+		printf '%s\n' doubleclick.net googlesyndication.com googleadservices.com ads.yahoo.com adnxs.com criteo.com taboola.com outbrain.com > "$tmpd/ads_dom"
+		resolve_domains "$tmpd/ads_dom" "$tmpd/ads_ip"
+		cat "$tmpd/ads_ip" >> "$tmpd/reject_ip"
+	fi
+	# geo direct: per-country zone files (ipdeny)
+	config_list_foreach routing geo_direct _geo_zone "$tmpd" 2>/dev/null
+
+	nft flush table inet usque 2>/dev/null
+	nft add table inet usque
+	nft add set inet usque direct4 '{ type ipv4_addr; flags interval; }'
+	nft add set inet usque reject4 '{ type ipv4_addr; flags interval; }'
+	nft add set inet usque proxy4 '{ type ipv4_addr; flags interval; }'
+	nft add set inet usque direct6 '{ type ipv6_addr; flags interval; }'
+	nft add set inet usque reject6 '{ type ipv6_addr; flags interval; }'
+	nft add set inet usque proxy6 '{ type ipv6_addr; flags interval; }'
+	_add_nft_elems() {
+		local file="$1" set="$2" v6="$3" line
+		while read -r line; do
+			[ -z "$line" ] && continue
+			case "$line" in
+				*:*) [ "$v6" = 6 ] && nft add element inet usque "$set" "{ $line }" 2>/dev/null ;;
+				*) [ "$v6" = 4 ] && nft add element inet usque "$set" "{ $line }" 2>/dev/null ;;
+			esac
+		done < "$file"
+	}
+	_add_nft_elems "$tmpd/direct_cidr" direct4 4; _add_nft_elems "$tmpd/direct_cidr" direct6 6
+	_add_nft_elems "$tmpd/direct_ip" direct4 4; _add_nft_elems "$tmpd/direct_ip" direct6 6
+	_add_nft_elems "$tmpd/reject_cidr" reject4 4; _add_nft_elems "$tmpd/reject_cidr" reject6 6
+	_add_nft_elems "$tmpd/reject_ip" reject4 4; _add_nft_elems "$tmpd/reject_ip" reject6 6
+	_add_nft_elems "$tmpd/proxy_cidr" proxy4 4; _add_nft_elems "$tmpd/proxy_cidr" proxy6 6
+	_add_nft_elems "$tmpd/proxy_ip" proxy4 4; _add_nft_elems "$tmpd/proxy_ip" proxy6 6
+	nft add chain inet usque mangle_fwd '{ type filter hook forward priority mangle; policy accept; }'
+	nft add chain inet usque mangle_out '{ type route hook output priority mangle; policy accept; }'
+	if [ "$CFG_ROUTE_MODE" = "direct" ]; then
+		nft add rule inet usque mangle_fwd "iifname \"$lan\" ip daddr @proxy4 meta mark set $MARK"
+		nft add rule inet usque mangle_fwd "iifname \"$lan\" ip6 daddr @proxy6 meta mark set $MARK"
+	else
+		nft add rule inet usque mangle_fwd "iifname \"$lan\" ip daddr @reject4 drop"
+		nft add rule inet usque mangle_fwd "iifname \"$lan\" ip6 daddr @reject6 drop"
+		nft add rule inet usque mangle_fwd "iifname \"$lan\" ip daddr @direct4 return"
+		nft add rule inet usque mangle_fwd "iifname \"$lan\" ip6 daddr @direct6 return"
+		nft add rule inet usque mangle_fwd "iifname \"$lan\" meta mark set $MARK"
+	fi
+	# proxy daemons + chain clients run as nobody (uid 65534): their output goes via WARP
+	nft add rule inet usque mangle_out 'meta skuid 65534 meta mark set 0x1'
+	rm -rf "$tmpd"
+	return 0
+}
+
+_geo_zone() {
+	local cc="$1" tmpd="$2"
+	[ -z "$cc" ] && return 0
+	curl -s --max-time 10 "https://www.ipdeny.com/ipblocks/data/countries/${cc}.zone" 2>/dev/null >> "$tmpd/direct_cidr" 2>/dev/null
+}
+
+setup_fw_ipt() {
+	command -v ipset >/dev/null 2>&1 || return 1
+	command -v iptables >/dev/null 2>&1 || return 1
+	local lan
+	lan=$(lan_dev)
+	ipset create usque-direct hash:net -exist
+	ipset create usque-reject hash:net -exist
+	ipset create usque-proxy hash:net -exist
+	ipset flush usque-direct; ipset flush usque-reject; ipset flush usque-proxy
+	config_list_foreach routing direct_cidr _ipset_add usque-direct
+	config_list_foreach routing reject_cidr _ipset_add usque-reject
+	config_list_foreach routing proxy_cidr _ipset_add usque-proxy
+	iptables -t mangle -N USQUE-FWD 2>/dev/null; iptables -t mangle -F USQUE-FWD
+	iptables -t mangle -N USQUE-OUT 2>/dev/null; iptables -t mangle -F USQUE-OUT
+	iptables -t mangle -C FORWARD -j USQUE-FWD 2>/dev/null || iptables -t mangle -A FORWARD -j USQUE-FWD
+	iptables -t mangle -C OUTPUT -j USQUE-OUT 2>/dev/null || iptables -t mangle -A OUTPUT -j USQUE-OUT
+	if [ "$CFG_ROUTE_MODE" = "direct" ]; then
+		iptables -t mangle -A USQUE-FWD -i "$lan" -m set --match-set usque-proxy dst -j MARK --set-mark "$MARK"
+	else
+		iptables -t mangle -A USQUE-FWD -i "$lan" -m set --match-set usque-reject dst -j DROP
+		iptables -t mangle -A USQUE-FWD -i "$lan" -m set --match-set usque-direct dst -j RETURN
+		iptables -t mangle -A USQUE-FWD -i "$lan" -j MARK --set-mark "$MARK"
+	fi
+	iptables -t mangle -A USQUE-OUT -m owner --uid-owner 65534 -j MARK --set-mark "$MARK"
+	return 0
+}
+
+_ipset_add() {
+	local set="$1" cidr="$2"
+	[ -n "$cidr" ] && ipset add "$set" "$cidr" -exist 2>/dev/null
+}
+
+setup_fw() {
+	setup_fw_nft || setup_fw_ipt || log "no nftables/ipset available, routing rules not applied"
+}
+
+teardown_fw() {
+	nft delete table inet usque 2>/dev/null
+	iptables -t mangle -D FORWARD -j USQUE-FWD 2>/dev/null
+	iptables -t mangle -D OUTPUT -j USQUE-OUT 2>/dev/null
+	iptables -t mangle -F USQUE-FWD 2>/dev/null; iptables -t mangle -X USQUE-FWD 2>/dev/null
+	iptables -t mangle -F USQUE-OUT 2>/dev/null; iptables -t mangle -X USQUE-OUT 2>/dev/null
+	ipset destroy usque-direct 2>/dev/null
+	ipset destroy usque-reject 2>/dev/null
+	ipset destroy usque-proxy 2>/dev/null
+}
+
+# ---------- DNS ----------
+apply_dns() {
+	local f="/tmp/dnsmasq.d/usque.conf"
+	mkdir -p /tmp/dnsmasq.d
+	{
+		echo "server=$CFG_WARP_DNS"
+		echo "server=2606:4700:4700::1111"
+		config_list_foreach routing direct_domain _dns_direct
+	} > "$f"
+	/etc/init.d/dnsmasq restart >/dev/null 2>&1
+}
+
+_dns_direct() {
+	local d="$1"
+	case "$CFG_DIRECT_MODE" in
+		doh) echo "server=/$d/127.0.0.1#5053" ;;
+		dot) echo "server=/$d/$CFG_DOT_SERVER" ;;
+		*) : ;;
+	esac
+}
+
+remove_dns() {
+	rm -f /tmp/dnsmasq.d/usque.conf
+	/etc/init.d/dnsmasq restart >/dev/null 2>&1
+}
+
+# ---------- local proxies ----------
+start_proxies() {
+	if [ "$CFG_SOCKS" = "1" ] && command -v microsocks >/dev/null 2>&1; then
+		start-stop-daemon -S -b -q -c nobody -m -p /var/run/usque-microsocks.pid \
+			-x /usr/bin/microsocks -- -i "$CFG_SOCKS_ADDR" -p "$CFG_SOCKS_PORT" 2>/dev/null
+	fi
+	if [ "$CFG_HTTP" = "1" ] && command -v tinyproxy >/dev/null 2>&1; then
+		{
+			echo "User nobody"; echo "Group nogroup"
+			echo "Port $CFG_HTTP_PORT"; echo "Listen $CFG_HTTP_ADDR"
+			echo "Timeout 600"; echo "DefaultErrorFile \"/usr/share/tinyproxy/default.html\""
+			echo "Syslog On"; echo "LogLevel Info"; echo "PidFile \"/var/run/usque-tinyproxy.pid\""
+			echo "MaxClients 100"; echo "MinSpareServers 2"; echo "MaxSpareServers 5"
+			echo "StartServers 2"; echo "ViaProxyName \"usque\""
+		} > /tmp/usque-tinyproxy.conf
+		tinyproxy -c /tmp/usque-tinyproxy.conf 2>/dev/null
+	fi
+}
+
+stop_proxies() {
+	[ -f /var/run/usque-microsocks.pid ] && kill "$(cat /var/run/usque-microsocks.pid)" 2>/dev/null
+	[ -f /var/run/usque-tinyproxy.pid ] && kill "$(cat /var/run/usque-tinyproxy.pid)" 2>/dev/null
+	rm -f /var/run/usque-microsocks.pid /var/run/usque-tinyproxy.pid
+}
+
+# ---------- chain proxy ----------
+# Route a chain server's IP via WARP (table 100) and remember it so
+# stop_chain can remove the rule again.
+add_chain_route() {
+	local host="$1" ip
+	[ -n "$host" ] || return 0
+	ip=$(nslookup "$host" "$CFG_WARP_DNS" 2>/dev/null | sed -n '/^Name:/,$p' | awk '/Address/ {print $NF; exit}')
+	[ -n "$ip" ] || return 0
+	ip rule add to "$ip" lookup "$TABLE" 2>/dev/null
+	echo "$ip" >> /var/run/usque-chain-ips 2>/dev/null
+}
+
+del_chain_routes() {
+	[ -f /var/run/usque-chain-ips ] || return 0
+	while read -r ip; do
+		[ -n "$ip" ] && ip rule del to "$ip" lookup "$TABLE" 2>/dev/null
+	done < /var/run/usque-chain-ips
+	rm -f /var/run/usque-chain-ips
+}
+
+setup_chain() {
+	[ "$CFG_CHAIN_ON" = "1" ] || return 0
+	case "$CFG_CHAIN_TYPE" in
+		openvpn|proton|vpngate)
+			command -v openvpn >/dev/null 2>&1 || { log "openvpn not installed, chain disabled"; return 1; }
+			[ -f "$CFG_CHAIN_CONF" ] || { log "chain config $CFG_CHAIN_CONF missing"; return 1; }
+			local remote_host
+			remote_host=$(awk '/^remote[ \t]/ {print $2; exit}' "$CFG_CHAIN_CONF")
+			add_chain_route "$remote_host"
+			openvpn --config "$CFG_CHAIN_CONF" --daemon --writepid /var/run/usque-chain.pid \
+				--dev-type tun --dev "$CHAIN_IF" \
+				--persist-tun --route-nopull >/dev/null 2>&1
+			sleep 2
+			;;
+		wireguard)
+			command -v wg >/dev/null 2>&1 || { log "wireguard-tools missing"; return 1; }
+			[ -f "$CFG_CHAIN_CONF" ] || { log "chain config $CFG_CHAIN_CONF missing"; return 1; }
+			ip link add dev "$CHAIN_IF" type wireguard 2>/dev/null
+			wg setconf "$CHAIN_IF" "$CFG_CHAIN_CONF" || return 1
+			awk -F= '/^Address[ \t]*=/ {gsub(/ /,"",$2); print $2}' "$CFG_CHAIN_CONF" | while read -r a; do
+				ip addr add "$a" dev "$CHAIN_IF" 2>/dev/null
+			done
+			ip link set "$CHAIN_IF" up
+			local ep host
+			ep=$(awk -F= '/^Endpoint[ \t]*=/ {gsub(/ /,"",$2); print $2; exit}' "$CFG_CHAIN_CONF")
+			host=${ep%:*}
+			add_chain_route "$host"
+			;;
+		http|socks5)
+			setup_chain_singbox || log "sing-box chain not available (needs sing-box)"
+			;;
+		*) : ;;
+	esac
+}
+
+setup_chain_singbox() {
+	command -v sing-box >/dev/null 2>&1 || return 1
+	local server port user pass
+	config_get server chain server ""
+	config_get port chain port ""
+	config_get user chain username ""
+	config_get pass chain password ""
+	[ -n "$server" ] || return 1
+	add_chain_route "$server"
+	{
+		echo '{'
+		echo '  "inbounds": [{"type":"tproxy","listen":"0.0.0.0","listen_port":1081,"sniff":true}],'
+		echo '  "outbounds": [{'
+		if [ "$CFG_CHAIN_TYPE" = "http" ]; then
+			echo "    \"type\":\"http\",\"server\":\"$server\",\"server_port\":${port:-8080},\"username\":\"$user\",\"password\":\"$pass\""
+		else
+			echo "    \"type\":\"socks\",\"server\":\"$server\",\"server_port\":${port:-1080},\"username\":\"$user\",\"password\":\"$pass\""
+		fi
+		echo '  }]'
+		echo '}'
+	} > /etc/usque/sing-box.json
+	start-stop-daemon -S -b -q -m -p /var/run/usque-singbox.pid \
+		-x /usr/bin/sing-box -- run -c /etc/usque/sing-box.json 2>/dev/null
+	if command -v nft >/dev/null 2>&1; then
+		local lan
+		lan=$(lan_dev)
+		nft add chain inet usque mangle_pre '{ type filter hook prerouting priority -150; policy accept; }' 2>/dev/null
+		nft add rule inet usque mangle_pre "iifname \"$lan\" meta l4proto { tcp, udp } tproxy to 127.0.0.1:1081" 2>/dev/null
+	fi
+}
+
+stop_chain() {
+	[ -f /var/run/usque-chain.pid ] && kill "$(cat /var/run/usque-chain.pid)" 2>/dev/null
+	[ -f /var/run/usque-singbox.pid ] && kill "$(cat /var/run/usque-singbox.pid)" 2>/dev/null
+	rm -f /var/run/usque-chain.pid /var/run/usque-singbox.pid
+	ip link del dev "$CHAIN_IF" 2>/dev/null
+	del_chain_routes
+}
+
+# ---------- main actions ----------
+do_start() {
+	load_cfg
+	[ "$CFG_ENABLED" = "1" ] || { log "usque is disabled in config"; return 0; }
+	# congestion control (best effort)
+	case "$CFG_CONGESTION" in
+		cubic|reno) sysctl -w net.ipv4.tcp_congestion_control="$CFG_CONGESTION" >/dev/null 2>&1 ;;
+		bbr|bbr3) sysctl -w net.ipv4.tcp_congestion_control=bbr >/dev/null 2>&1 ;;
+	esac
+	if [ "$CFG_TUNNEL_MODE" = "masque" ]; then
+		# MASQUE: the engine + router agent own the TUN and the tunnel
+		# routes (table 100, fwmark 0x1). The chain-exit helper is not
+		# wired into the MASQUE engine yet; use WireGuard mode for it.
+		masque_start || return 1
+		setup_fw
+		apply_dns
+		start_proxies
+		date +%s > "$STATE_FILE"
+		log "usque started (MASQUE engine, account $CFG_ACCOUNT)"
+		return 0
+	fi
+	wg_up || return 1
+	setup_chain
+	route_up
+	setup_fw
+	apply_dns
+	start_proxies
+	date +%s > "$STATE_FILE"
+	log "usque started (account $CFG_ACCOUNT)"
+}
+
+do_stop() {
+	load_cfg
+	if [ "$CFG_TUNNEL_MODE" = "masque" ]; then
+		masque_stop
+		stop_proxies
+		teardown_fw
+		remove_dns
+		rm -f "$STATE_FILE"
+		log "usque stopped (MASQUE engine)"
+		return 0
+	fi
+	stop_chain
+	stop_proxies
+	teardown_fw
+	route_down
+	wg_down
+	remove_dns
+	rm -f "$STATE_FILE"
+	log "usque stopped"
+}
+
+do_status() {
+	load_cfg
+	if [ "$CFG_TUNNEL_MODE" = "masque" ]; then
+		local st phase
+		st=$(masque_status_json)
+		phase=$(echo "$st" | jq -r '.phase_name // empty' 2>/dev/null)
+		if [ -n "$phase" ]; then
+			echo "running (MASQUE)"
+			echo "phase: $phase"
+			echo "exit_ip: $(echo "$st" | jq -r '.exit_ipv4 // empty' 2>/dev/null)"
+			echo "exit_country: $(echo "$st" | jq -r '.exit_country // empty' 2>/dev/null)"
+		else
+			echo "stopped"
+		fi
+		return 0
+	fi
+	if ip link show "$WG_IF" >/dev/null 2>&1; then
+		echo "running"
+		echo "account: $CFG_ACCOUNT"
+		echo "region: $CFG_REGION"
+		wg show "$WG_IF" latest-handshakes 2>/dev/null
+	else
+		echo "stopped"
+	fi
+}
+
+do_status_json() {
+	load_cfg
+	local running=false uptime="" exit_ip="" country="" latency=""
+	local socks="off" http="off" chain="off" dns="$CFG_WARP_DNS"
+	local tunnel_mode="$CFG_TUNNEL_MODE" masque_phase="" masque_error=""
+	if [ "$tunnel_mode" = "masque" ]; then
+		local st
+		st=$(masque_status_json)
+		masque_phase=$(echo "$st" | jq -r '.phase_name // empty' 2>/dev/null)
+		masque_error=$(echo "$st" | jq -r '.error // empty' 2>/dev/null)
+		if [ -n "$masque_phase" ] && [ "$masque_phase" != "disconnected" ]; then
+			running=true
+			[ -f "$STATE_FILE" ] && uptime="$(( $(date +%s) - $(cat "$STATE_FILE") ))s"
+			exit_ip=$(echo "$st" | jq -r '.exit_ipv4 // empty' 2>/dev/null)
+			country=$(echo "$st" | jq -r '.exit_country // empty' 2>/dev/null)
+		fi
+	elif ip link show "$WG_IF" >/dev/null 2>&1; then
+		running=true
+		[ -f "$STATE_FILE" ] && uptime="$(( $(date +%s) - $(cat "$STATE_FILE") ))s"
+		exit_ip=$(curl -s --interface "$WG_IF" --max-time 5 https://api.ipify.org 2>/dev/null)
+		country=$(curl -s --interface "$WG_IF" --max-time 5 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | awk -F= '/^loc=/{print $2}')
+		latency=$(ping -c 2 -W 2 -I "$WG_IF" 1.1.1.1 2>/dev/null | awk -F/ '/rtt/ {print $5 " ms"}')
+	fi
+	[ "$CFG_SOCKS" = "1" ] && [ -f /var/run/usque-microsocks.pid ] && socks="on ($CFG_SOCKS_ADDR:$CFG_SOCKS_PORT)"
+	[ "$CFG_HTTP" = "1" ] && [ -f /var/run/usque-tinyproxy.pid ] && http="on ($CFG_HTTP_ADDR:$CFG_HTTP_PORT)"
+	[ "$CFG_CHAIN_ON" = "1" ] && [ "$CFG_CHAIN_TYPE" != "none" ] && chain="$CFG_CHAIN_TYPE"
+	_dep() { command -v "$1" >/dev/null 2>&1 && echo true || echo false; }
+	jq -n \
+		--argjson running "$running" \
+		--arg account "$CFG_ACCOUNT" \
+		--arg exit_region "$CFG_REGION" \
+		--arg uptime "$uptime" \
+		--arg exit_ip "$exit_ip" \
+		--arg exit_country "$country" \
+		--arg latency "$latency" \
+		--arg socks "$socks" \
+		--arg http "$http" \
+		--arg chain "$chain" \
+		--arg dns "$dns" \
+		--arg tunnel_mode "$tunnel_mode" \
+		--arg masque_phase "$masque_phase" \
+		--arg masque_error "$masque_error" \
+		--argjson wg "$(_dep wg)" \
+		--argjson openvpn "$(_dep openvpn)" \
+		--argjson microsocks "$(_dep microsocks)" \
+		--argjson tinyproxy "$(_dep tinyproxy)" \
+		--argjson singbox "$(_dep sing-box)" \
+		--argjson doh "$(_dep https-dns-proxy)" \
+		'{running:$running, account:$account, exit_region:$exit_region, uptime:$uptime,
+		  exit_ip:$exit_ip, exit_country:$exit_country, latency:$latency,
+		  socks:$socks, http:$http, chain:$chain, dns:$dns,
+		  tunnel_mode:$tunnel_mode, masque_phase:$masque_phase, masque_error:$masque_error,
+		  deps:{"wireguard":$wg, "openvpn":$openvpn, "microsocks":$microsocks,
+		        "tinyproxy":$tinyproxy, "sing-box":$singbox, "https-dns-proxy":$doh}}'
+}
+
+do_fetch_subscriptions() {
+	load_cfg
+	local tmp batch
+	tmp=$(mktemp)
+	batch=$(mktemp)
+	# drop previously discovered endpoints
+	uci show usque 2>/dev/null | grep "=endpoint" | cut -d. -f2 | cut -d= -f1 | while read -r s; do
+		echo "delete usque.$s" >> "$batch"
+	done
+	config_foreach _fetch_one subscription
+	uci -q batch < "$batch" 2>/dev/null
+	uci commit usque
+	rm -f "$tmp" "$batch"
+}
+
+_fetch_one() {
+	local section="$1" url tier enabled
+	config_get url "$section" url ""
+	config_get tier "$section" tier "free"
+	config_get_bool enabled "$section" enabled 0
+	[ "$enabled" = "1" ] || return 0
+	[ -n "$url" ] || return 0
+	local data name
+	data=$(curl -s --max-time 20 "$url" 2>/dev/null)
+	[ -z "$data" ] && return 0
+	echo "$data" | grep -E '^[A-Za-z0-9._-]+(:[0-9]+)?$' | while read -r line; do
+		local host port
+		host=${line%%:*}; port=${line##*:}
+		[ "$host" = "$port" ] && port="2408"
+		name=$(uci add usque endpoint 2>/dev/null)
+		[ -n "$name" ] || continue
+		uci set "usque.$name.host=$host"
+		uci set "usque.$name.port=$port"
+		uci set "usque.$name.tier=$tier"
+		uci set "usque.$name.latency=-"
+		uci set "usque.$name.selected=0"
+	done
+}
+
+do_test_endpoints() {
+	load_cfg
+	config_foreach _test_one endpoint
+	uci commit usque
+}
+
+_test_one() {
+	local section="$1" host port lat
+	config_get host "$section" host ""
+	config_get port "$section" port "2408"
+	[ -n "$host" ] || return 0
+	lat=$(ping -c 2 -W 2 -q "$host" 2>/dev/null | awk -F/ '/rtt/ {print $5}')
+	[ -z "$lat" ] && lat="-"
+	uci set "usque.$section.latency=$lat"
+}
+
+do_apply_scene() {
+	local scene="$1"
+	[ -n "$scene" ] || { echo "usage: apply-scene <name>"; return 1; }
+	load_cfg
+	local account chain endpoint region ippref
+	config_get account "$scene" account ""
+	config_get chain "$scene" chain ""
+	config_get endpoint "$scene" endpoint "auto"
+	config_get region "$scene" region "auto"
+	config_get ippref "$scene" ip_preference "auto"
+	[ -n "$account" ] && uci set usque.global.account="$account"
+	[ -n "$region" ] && uci set usque.exit.region="$region"
+	[ -n "$endpoint" ] && uci set usque.exit.endpoint="$endpoint"
+	[ -n "$ippref" ] && uci set usque.exit.ip_preference="$ippref"
+	if [ -n "$chain" ] && [ "$chain" != "" ]; then
+		uci set usque.chain.type="$chain"
+		uci set usque.chain.enabled=1
+	else
+		uci set usque.chain.enabled=0
+	fi
+	uci commit usque
+	if ip link show "$WG_IF" >/dev/null 2>&1; then
+		do_stop
+		do_start
+	fi
+	log "scene $scene applied"
+}
+
+case "$1" in
+	start) do_start ;;
+	stop) do_stop ;;
+	restart) do_stop; do_start ;;
+	reload) do_stop; do_start ;;
+	status) do_status ;;
+	status-json) do_status_json ;;
+	fetch-subscriptions) do_fetch_subscriptions ;;
+	test-endpoints) do_test_endpoints ;;
+	apply-scene) do_apply_scene "$2" ;;
+	masque-register) load_cfg; router_cmd '{"cmd":"register"}' ;;
+	masque-status) masque_status_json ;;
+	*) echo "usage: $0 {start|stop|restart|reload|status|status-json|fetch-subscriptions|test-endpoints|apply-scene <name>|masque-register|masque-status}"; exit 1 ;;
+esac

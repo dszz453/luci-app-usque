@@ -1,0 +1,178 @@
+diff --git a/crates/usque-agent/src/linux/network.rs b/crates/usque-agent/src/linux/network.rs
+index b9c8195..26aedc7 100644
+--- a/crates/usque-agent/src/linux/network.rs
++++ b/crates/usque-agent/src/linux/network.rs
+@@ -259,7 +259,9 @@ pub fn verify_tun_descriptor(resources: &Resources, descriptor: &OwnedFd) -> io:
+     if unsafe {
+         libc::ioctl(
+             descriptor.as_raw_fd(),
+-            0x8004_54d2 as libc::c_ulong,
++            // musl: ioctl request is c_int, glibc: c_ulong; use the
++            // libc constant of the platform's Ioctl type (same value).
++            libc::TUNGETIFF,
+             &mut request,
+         )
+     } != 0
+@@ -303,7 +305,7 @@ pub fn create_tun(resources: &mut Resources) -> io::Result<File> {
+     // IFF_TUN | IFF_NO_PI | IFF_TUN_EXCL: never attach an existing interface.
+     request.ifr_ifru.ifru_flags = (0x0001 | 0x1000 | 0x8000) as i16;
+     // SAFETY: request is a complete mutable ifreq and file is /dev/net/tun.
+-    if unsafe { libc::ioctl(file.as_raw_fd(), 0x4004_54ca as libc::c_ulong, &mut request) } < 0 {
++    if unsafe { libc::ioctl(file.as_raw_fd(), libc::TUNSETIFF, &mut request) } < 0 {
+         return Err(io::Error::last_os_error());
+     }
+     let index = interface_index(&resources.interface_name)?;
+diff --git a/crates/usque-ipc/src/unix_fd.rs b/crates/usque-ipc/src/unix_fd.rs
+index 418e8b2..fb6806b 100644
+--- a/crates/usque-ipc/src/unix_fd.rs
++++ b/crates/usque-ipc/src/unix_fd.rs
+@@ -120,7 +120,9 @@ fn receive_exact(
+         message.msg_iov = &mut iov;
+         message.msg_iovlen = 1;
+         message.msg_control = control.as_mut_ptr().cast();
+-        message.msg_controllen = mem::size_of_val(&control);
++        // musl: msg_controllen is socklen_t (u32), glibc: size_t (usize).
++        // `as _` casts to the field's actual type on either libc.
++        message.msg_controllen = mem::size_of_val(&control) as _;
+         // SAFETY: message references live, writable iov and control buffers.
+         let received = unsafe { libc::recvmsg(socket, &mut message, libc::MSG_CMSG_CLOEXEC) };
+         if received < 0 {
+@@ -141,8 +143,11 @@ fn receive_exact(
+         unsafe {
+             let mut header = libc::CMSG_FIRSTHDR(&message);
+             while !header.is_null() {
+-                let data_length = (*header)
+-                    .cmsg_len
++                // musl: cmsg_len is socklen_t (u32), glibc: size_t (usize).
++                // Normalize to usize so the arithmetic below is identical
++                // on both libcs. (CMSG_LEN itself returns u32 here, so it
++                // needs the cast too; on glibc it is already usize.)
++                let data_length = ((*header).cmsg_len as usize)
+                     .saturating_sub(libc::CMSG_LEN(0) as usize);
+                 match ((*header).cmsg_level, (*header).cmsg_type) {
+                     (libc::SOL_SOCKET, libc::SCM_RIGHTS) => {
+@@ -217,11 +222,11 @@ pub fn send_frame(
+         message.msg_control = control.as_mut_ptr().cast();
+         // SAFETY: buffer is cmsghdr-aligned and has room for one RawFd.
+         unsafe {
+-            message.msg_controllen = libc::CMSG_SPACE(mem::size_of::<RawFd>() as _) as usize;
++            message.msg_controllen = libc::CMSG_SPACE(mem::size_of::<RawFd>() as _) as _;
+             let header = libc::CMSG_FIRSTHDR(&message);
+             (*header).cmsg_level = libc::SOL_SOCKET;
+             (*header).cmsg_type = libc::SCM_RIGHTS;
+-            (*header).cmsg_len = libc::CMSG_LEN(mem::size_of::<RawFd>() as _) as usize;
++            (*header).cmsg_len = libc::CMSG_LEN(mem::size_of::<RawFd>() as _) as _;
+             ptr::write_unaligned(libc::CMSG_DATA(header).cast::<RawFd>(), fd.as_raw_fd());
+         }
+     }
+diff --git a/crates/usque-transport/src/udp_io/unix_batch.rs b/crates/usque-transport/src/udp_io/unix_batch.rs
+index 688e991..845cee4 100644
+--- a/crates/usque-transport/src/udp_io/unix_batch.rs
++++ b/crates/usque-transport/src/udp_io/unix_batch.rs
+@@ -50,19 +50,27 @@ pub(super) fn try_recv_batch(
+                 },
+             });
+         let mut messages: [libc::mmsghdr; UDP_BATCH_SIZE] =
+-            std::array::from_fn(|index| libc::mmsghdr {
+-                msg_hdr: libc::msghdr {
+-                    msg_name: ptr::from_mut(&mut addresses[index]).cast(),
+-                    msg_namelen: mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t,
+-                    msg_iov: ptr::from_mut(&mut iovecs[index]),
+-                    msg_iovlen: 1,
+-                    msg_control: controls.as_mut().map_or(ptr::null_mut(), |controls| {
+-                        controls[index].0.as_mut_ptr().cast()
+-                    }),
+-                    msg_controllen: if controls.is_some() { 32 } else { 0 },
+-                    msg_flags: 0,
+-                },
+-                msg_len: 0,
++            std::array::from_fn(|index| {
++                // SAFETY: all-zero msghdr is a valid bit pattern (null
++                // pointers, zero lengths); padding stays zeroed. Built by
++                // assignment because musl's msghdr has private padding
++                // fields, so struct-literal and struct-update syntax
++                // cannot name them from outside the libc crate.
++                let mut msg_hdr: libc::msghdr = unsafe { mem::zeroed() };
++                msg_hdr.msg_name = ptr::from_mut(&mut addresses[index]).cast();
++                msg_hdr.msg_namelen =
++                    mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
++                msg_hdr.msg_iov = ptr::from_mut(&mut iovecs[index]);
++                msg_hdr.msg_iovlen = 1;
++                msg_hdr.msg_control = controls.as_mut().map_or(ptr::null_mut(), |controls| {
++                    controls[index].0.as_mut_ptr().cast()
++                });
++                msg_hdr.msg_controllen = if controls.is_some() { 32 } else { 0 };
++                msg_hdr.msg_flags = 0;
++                libc::mmsghdr {
++                    msg_hdr,
++                    msg_len: 0,
++                }
+             });
+         // SAFETY: `socket` owns a valid nonblocking UDP fd for the duration of
+         // this call. `messages[..requested]`, their one-element iovec entries,
+@@ -76,7 +84,8 @@ pub(super) fn try_recv_batch(
+                 socket.as_raw_fd(),
+                 messages.as_mut_ptr(),
+                 requested as libc::c_uint,
+-                libc::MSG_DONTWAIT | libc::MSG_TRUNC,
++                // musl: mmsg flags are c_uint, glibc: c_int.
++                (libc::MSG_DONTWAIT | libc::MSG_TRUNC) as _,
+                 ptr::null_mut(),
+             )
+         };
+@@ -177,17 +186,24 @@ pub(super) fn try_send_batch(
+             }
+         });
+         let mut messages: [libc::mmsghdr; UDP_BATCH_SIZE] =
+-            std::array::from_fn(|index| libc::mmsghdr {
+-                msg_hdr: libc::msghdr {
+-                    msg_name: ptr::from_mut(&mut addresses[index]).cast(),
+-                    msg_namelen: address_lengths[index],
+-                    msg_iov: ptr::from_mut(&mut iovecs[index]),
+-                    msg_iovlen: 1,
+-                    msg_control: ptr::null_mut(),
+-                    msg_controllen: 0,
+-                    msg_flags: 0,
+-                },
+-                msg_len: 0,
++            std::array::from_fn(|index| {
++                // SAFETY: all-zero msghdr is a valid bit pattern (null
++                // pointers, zero lengths); padding stays zeroed. Built by
++                // assignment because musl's msghdr has private padding
++                // fields, so struct-literal and struct-update syntax
++                // cannot name them from outside the libc crate.
++                let mut msg_hdr: libc::msghdr = unsafe { mem::zeroed() };
++                msg_hdr.msg_name = ptr::from_mut(&mut addresses[index]).cast();
++                msg_hdr.msg_namelen = address_lengths[index];
++                msg_hdr.msg_iov = ptr::from_mut(&mut iovecs[index]);
++                msg_hdr.msg_iovlen = 1;
++                msg_hdr.msg_control = ptr::null_mut();
++                msg_hdr.msg_controllen = 0;
++                msg_hdr.msg_flags = 0;
++                libc::mmsghdr {
++                    msg_hdr,
++                    msg_len: 0,
++                }
+             });
+         // SAFETY: `socket` owns a valid nonblocking UDP fd for the duration of
+         // this call. `messages[..requested]`, each one-element iovec, and every
+@@ -200,7 +216,8 @@ pub(super) fn try_send_batch(
+                 socket.as_raw_fd(),
+                 messages.as_mut_ptr(),
+                 requested as libc::c_uint,
+-                libc::MSG_DONTWAIT,
++                // musl: mmsg flags are c_uint, glibc: c_int.
++                libc::MSG_DONTWAIT as _,
+             )
+         };
+         if sent < 0 {
+@@ -344,7 +361,8 @@ pub(super) fn try_send_segmented(
+                 socket.as_raw_fd(),
+                 messages.as_mut_ptr(),
+                 message_count as libc::c_uint,
+-                libc::MSG_DONTWAIT,
++                // musl: mmsg flags are c_uint, glibc: c_int.
++                libc::MSG_DONTWAIT as _,
+             )
+         };
+         if sent < 0 {

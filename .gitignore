@@ -1,0 +1,10 @@
+# Build outputs and generated files
+router/target/
+*.ipk
+root/usr/share/usque/bundles/*.ipk
+root/usr/lib/usque/usque-engine
+root/usr/bin/usque-router-agent
+root/etc/usque/install.json
+
+# Release staging (uploaded as GitHub release assets, not committed)
+releases/

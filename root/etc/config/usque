@@ -1,0 +1,72 @@
+config usque 'global'
+	option enabled '0'
+	option account 'default'
+	option tunnel_mode 'masque'
+
+config account 'default'
+	option name 'default'
+	option tier 'free'
+	option license_key ''
+	option device_id ''
+	option token ''
+	option private_key ''
+	option ipv4 ''
+	option ipv6 ''
+	option peer_key ''
+	option endpoint 'engage.cloudflareclient.com:2408'
+	option reserved '0,0,0'
+
+config proxy 'proxy'
+	option tun '1'
+	option socks '1'
+	option socks_addr '0.0.0.0'
+	option socks_port '1080'
+	option http '1'
+	option http_addr '0.0.0.0'
+	option http_port '8080'
+	option system_proxy '0'
+
+config exit 'exit'
+	option region 'auto'
+	option endpoint 'auto'
+	option ip_preference 'auto'
+	option endpoint_selection 'automatic'
+	option endpoint_ipv4 '162.159.198.2'
+	option endpoint_ipv6 '2606:4700:103::2'
+	option endpoint_port '443'
+	option endpoint_sni 'speed.cloudflare.com'
+	option endpoint_preset_region ''
+
+config transport 'transport'
+	option congestion 'cubic'
+	option mtu '1280'
+	option keepalive '25'
+
+config dns 'dns'
+	option warp_dns '1.1.1.1'
+	option direct_mode 'doh'
+	option doh_url 'https://dns.cloudflare.com/dns-query'
+	option dot_server '1.1.1.1'
+
+config routing 'routing'
+	option mode 'proxy'
+	option ads_block '0'
+	list direct_domain
+	list direct_cidr
+	list reject_domain
+	list reject_cidr
+	list proxy_domain
+	list proxy_cidr
+	list geo_direct
+
+config chain 'chain'
+	option enabled '0'
+	option type 'none'
+	option name ''
+	option server ''
+	option port ''
+	option username ''
+	option password ''
+	option config_file ''
+
+config vpngate 'vpngate'

@@ -1,0 +1,82 @@
+<%+header%>
+<h2 name="content"><%:Usque WARP - 首页%></h2>
+<div class="cbi-map">
+	<div class="cbi-section">
+		<div class="cbi-section-node">
+			<div style="display:flex;gap:16px;align-items:center;flex-wrap:wrap">
+				<div>
+					<div style="font-size:15px"><span id="usque-state">--</span></div>
+					<div style="color:#666;margin-top:4px">
+						<span id="usque-account">--</span> ·
+						<span id="usque-exit">--</span> ·
+						<span id="usque-uptime">--</span>
+					</div>
+				</div>
+				<div style="margin-left:auto;display:flex;gap:8px">
+					<button class="btn cbi-button cbi-button-apply" id="usque-connect"><%:连接%></button>
+					<button class="btn cbi-button cbi-button-reset" id="usque-disconnect"><%:断开%></button>
+				</div>
+			</div>
+		</div>
+	</div>
+	<div class="cbi-section">
+		<h3><%:出口与网络%></h3>
+		<div class="cbi-section-node">
+			<table class="table">
+				<tr><td style="width:140px"><%:出口 IP%></td><td id="usque-ip">--</td></tr>
+				<tr><td><%:出口地区%></td><td id="usque-region">--</td></tr>
+				<tr><td><%:延迟%></td><td id="usque-latency">--</td></tr>
+				<tr><td><%:SOCKS5%></td><td id="usque-socks">--</td></tr>
+				<tr><td><%:HTTP 代理%></td><td id="usque-http">--</td></tr>
+				<tr><td><%:链式代理%></td><td id="usque-chain">--</td></tr>
+				<tr><td><%:DNS%></td><td id="usque-dns">--</td></tr>
+			</table>
+		</div>
+	</div>
+	<div class="cbi-section">
+		<h3><%:组件状态%></h3>
+		<div class="cbi-section-node">
+			<table class="table" id="usque-deps">
+				<tr><td>WireGuard</td><td id="dep-wg">--</td></tr>
+				<tr><td>OpenVPN（链式代理）</td><td id="dep-ovpn">--</td></tr>
+				<tr><td>microsocks（SOCKS5）</td><td id="dep-socks">--</td></tr>
+				<tr><td>tinyproxy（HTTP 代理）</td><td id="dep-http">--</td></tr>
+				<tr><td>sing-box（HTTP/SOCKS5 链式出口）</td><td id="dep-singbox">--</td></tr>
+				<tr><td>https-dns-proxy（DoH）</td><td id="dep-doh">--</td></tr>
+			</table>
+			<p style="color:#666"><%:缺失的可选组件可在「设置」页一键安装（需要 opkg 软件源）。%></p>
+		</div>
+	</div>
+</div>
+<script type="text/javascript">
+function usqueRefresh() {
+	fetch('<%=url("admin/services/usque/api/status")%>').then(function(r){return r.json();}).then(function(j){
+		document.getElementById('usque-state').textContent = j.running ? '<%:已连接%>' : '<%:未连接%>';
+		document.getElementById('usque-account').textContent = '<%:账号%>：' + (j.account || '--');
+		document.getElementById('usque-exit').textContent = '<%:出口%>：' + (j.exit_region || '--');
+		document.getElementById('usque-uptime').textContent = j.uptime ? '<%:运行%> ' + j.uptime : '';
+		document.getElementById('usque-ip').textContent = j.exit_ip || '--';
+		document.getElementById('usque-region').textContent = j.exit_country || '--';
+		document.getElementById('usque-latency').textContent = j.latency || '--';
+		document.getElementById('usque-socks').textContent = j.socks || '--';
+		document.getElementById('usque-http').textContent = j.http || '--';
+		document.getElementById('usque-chain').textContent = j.chain || '--';
+		document.getElementById('usque-dns').textContent = j.dns || '--';
+		var dep = j.deps || {};
+		var map = {'dep-wg':'wireguard','dep-ovpn':'openvpn','dep-socks':'microsocks','dep-http':'tinyproxy','dep-singbox':'sing-box','dep-doh':'https-dns-proxy'};
+		for (var id in map) {
+			var el = document.getElementById(id);
+			if (el) el.textContent = dep[map[id]] ? '<%:已安装%>' : '<%:未安装%>';
+		}
+	}).catch(function(){});
+}
+document.getElementById('usque-connect').addEventListener('click', function(){
+	fetch('<%=url("admin/services/usque/api/connect")%>').then(function(){ setTimeout(usqueRefresh, 3000); });
+});
+document.getElementById('usque-disconnect').addEventListener('click', function(){
+	fetch('<%=url("admin/services/usque/api/disconnect")%>').then(function(){ setTimeout(usqueRefresh, 2000); });
+});
+usqueRefresh();
+setInterval(usqueRefresh, 10000);
+</script>
+<%+footer%>

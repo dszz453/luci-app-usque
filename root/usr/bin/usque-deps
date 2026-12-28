@@ -1,0 +1,17 @@
+#!/bin/sh
+# usque-deps - install the optional components used by luci-app-usque
+# (chain proxy, local proxies, DoH). Requires working opkg feeds.
+LOG="/tmp/usque-deps.log"
+{
+	opkg update
+	for pkg in openvpn-openssl microsocks tinyproxy sing-box https-dns-proxy; do
+		if opkg list-installed 2>/dev/null | grep -q "^$pkg "; then
+			echo "$pkg already installed"
+		else
+			echo "installing $pkg ..."
+			opkg install "$pkg" || echo "$pkg install failed"
+		fi
+	done
+	echo "done"
+} > "$LOG" 2>&1
+cat "$LOG"
