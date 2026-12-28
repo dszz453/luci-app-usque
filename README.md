@@ -182,10 +182,9 @@ CARGO_BUILD_JOBS=2 RUSTFLAGS="-C link-self-contained=no" \
 `root/etc/usque/install.json`（schema_version 1、version 0.4.1、
 protocol_version 3、format ipk、architecture amd64）。
 
-打包时把 LuCI 文件（`luasrc/`）与系统文件（`root/`）按 OpenWrt ipk
-结构组装（control、data、conffiles、postinst），依赖包用
-`resolve-deps.py` 按 `bundles-list.tsv` 从 24.10.8 官方源重新下载。
-打包脚本不包含在本仓库中，发布时另行添加。
+打包用仓库根目录的 `./build-ipk.sh`：把 LuCI 文件（`luasrc/`）与系统文件
+（`root/`）按 OpenWrt ipk 结构组装（control、data、conffiles、postinst），
+依赖包用 `resolve-deps.py` 按 `bundles-list.tsv` 从 24.10.8 官方源重新下载。
 
 也可以把整个目录放进 OpenWrt feeds/luci/applications，用自带 Makefile
 编译（不含 MASQUE 引擎二进制，需另行编译放入）。
