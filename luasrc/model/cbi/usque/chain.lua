@@ -1,3 +1,6 @@
+-- OpenWrt 24.10 的 ucode 桥接环境里没有全局翻译函数 _，没有就退回原文。
+local _ = _ or function(s) return s end
+
 map = Map("usque", _("Usque WARP - 链式代理"), _("对应原应用的链式代理：从 WARP 出口再经 OpenVPN、WireGuard、Proton VPN、VPN Gate、HTTP 或 SOCKS5 出去。"))
 
 s = map:section(NamedSection, "chain", "chain", _("链式出口"))

@@ -1,3 +1,6 @@
+-- OpenWrt 24.10 的 ucode 桥接环境里没有全局翻译函数 _，没有就退回原文。
+local _ = _ or function(s) return s end
+
 map = Map("usque", _("Usque WARP - 通用"), _("对应原应用的首页设置：账号、出口地区与传输参数。"))
 local uci = require("luci.model.uci").cursor()
 

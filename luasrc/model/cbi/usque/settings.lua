@@ -1,3 +1,6 @@
+-- OpenWrt 24.10 的 ucode 桥接环境里没有全局翻译函数 _，没有就退回原文。
+local _ = _ or function(s) return s end
+
 map = Map("usque", _("Usque WARP - 设置"), _("高级设置、组件管理与关于。"))
 
 s = map:section(NamedSection, "global", "usque", _("组件与维护"))

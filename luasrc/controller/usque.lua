@@ -4,6 +4,9 @@
 -- Accounts, Settings.
 module("luci.controller.usque", package.seeall)
 
+-- OpenWrt 24.10 的 ucode 桥接环境里没有全局翻译函数 _，没有就退回原文。
+local _ = _ or function(s) return s end
+
 function index()
 	local page
 
