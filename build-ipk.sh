@@ -1,6 +1,8 @@
 #!/bin/sh
 # Build luci-app-usque_0.4.1-1_all.ipk from this source tree.
-# No OpenWrt SDK needed: assembles the ipk (ar + data.tar.gz + control.tar.gz).
+# No OpenWrt SDK needed: assembles the ipk as a gzip-compressed tarball
+# (./debian-binary, ./data.tar.gz, ./control.tar.gz), the format OpenWrt
+# 24.10 uses; 24.10 opkg rejects the old ar archive format.
 set -e
 PKG=luci-app-usque
 VER=0.4.1-1
@@ -50,6 +52,7 @@ printf '2.0\n' > "$CTRL/debian-binary"
 (cd "$STAGE" && tar --owner=0 --group=0 --numeric-owner -czf "$CTRL/data.tar.gz" .)
 (cd "$CTRL" && tar --owner=0 --group=0 --numeric-owner -czf control.tar.gz control conffiles postinst)
 rm -f "$OUT"
-ar rcs "$OUT" "$CTRL/debian-binary" "$CTRL/control.tar.gz" "$CTRL/data.tar.gz"
+# OpenWrt 24.10 packages are gzip-compressed tarballs, not ar archives.
+(cd "$CTRL" && tar --owner=0 --group=0 --numeric-owner -czf "$OUT" ./debian-binary ./data.tar.gz ./control.tar.gz)
 echo "built $OUT"
 ls -l "$OUT"
